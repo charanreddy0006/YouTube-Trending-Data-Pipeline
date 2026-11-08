@@ -39,7 +39,7 @@ The pipeline uses:
 - **AWS Lambda** for API ingestion, reference-data transformation, and data-quality validation.
 - **AWS Glue / PySpark** for large-scale data transformation.
 - **AWS Glue Data Catalog** to manage table metadata.
-- **AWS Step Functions** to orchestrate processing, parallel branches, decisions, and notifications.
+- **AWS Step Functions** to orchestrate processing, sequential tasks, decisions, and notifications.
 - **Amazon Athena** to query cataloged datasets with SQL.
 - **Amazon SNS** to publish pipeline notifications.
 - **Amazon CloudWatch** to inspect logs and diagnose execution issues.
@@ -76,8 +76,6 @@ This project addresses those challenges by creating a repeatable workflow to:
 
 ## 4. Architecture
 
-## 4. Architecture
-
 The following diagram illustrates the end-to-end architecture of the
 YouTube Trending Data Pipeline, including data ingestion, AWS processing,
 data quality validation, analytics, and workflow orchestration.
@@ -90,11 +88,13 @@ data quality validation, analytics, and workflow orchestration.
   />
 </p>
 
+The diagram is illustrative: it depicts parallel processing, an optional external dataset, and QuickSight. The checked-in state machine is sequential, and this repository does not define QuickSight resources or an external-dataset ingestion step. The state-machine JSON and source code are authoritative for implemented behavior.
+
 ### Orchestration behavior
 
 - Step Functions starts the ingestion Lambda.
 - A short wait allows ingestion writes to complete before downstream processing.
-- Reference-data conversion and Bronze-to-Silver transformation execute in a **Parallel** state.
+- Reference-data conversion runs first, followed by the Bronze-to-Silver Glue job. The checked-in state machine is sequential; it contains no **Parallel** state.
 - The data-quality Lambda checks the Silver dataset.
 - A **Choice** state evaluates the quality result.
 - The Silver-to-Gold Glue job runs when quality passes.
@@ -216,7 +216,7 @@ Do not assume Gold table names or columns without checking the deployed Glue job
 | 10 | SNS | Publishes configured success or failure notifications |
 | 11 | Athena | Queries cataloged datasets using SQL |
 
-The exact input and output JSON for each state is defined by the state machine. Inspect execution history when diagnosing a failed run.
+The checked-in state machine invokes the reference transformation Lambda with only `{"triggered_by":"step_functions"}`. The Lambda processes S3 event records (or a direct event containing an `s3` field), so this invocation has no records to process and returns an empty `processed` list. As written, reference-data conversion is therefore a no-op in this workflow. The Silver-to-Gold job treats reference data as optional and can proceed without category names. Inspect execution history when diagnosing a run.
 
 ---
 
@@ -229,7 +229,7 @@ The exact input and output JSON for each state is defined by the state machine. 
 | Cloud storage | Amazon S3 | Data lake layers |
 | Serverless compute | AWS Lambda | Ingestion, reference transformation, quality checks |
 | ETL | AWS Glue / PySpark | Distributed transformations |
-| Workflow | AWS Step Functions | Task orchestration, parallel execution, branching |
+| Workflow | AWS Step Functions | Sequential task orchestration and conditional branching |
 | Metadata | AWS Glue Data Catalog | Database, table, and partition metadata |
 | Query engine | Amazon Athena | SQL analysis |
 | Notifications | Amazon SNS | Success/failure notifications |
@@ -276,43 +276,34 @@ Keep this diagram synchronized with the files actually committed to Git. Cloud r
 
 ```text
 YouTube-Trending-Data-Pipeline/
-│
-├── lambda/
-│   ├── youtube_api_integstion/
-│   │   └── lambda_function.py
-│   ├── json_to_parquet/
-│   │   └── lambda_function.py
-│   └── data_quality/
-│       └── lambda_function.py
-│
-├── glue_jobs/
-│   ├── bronze_to_silver_statistics.py
-│   └── silver_to_gold_analytics.py
-│
-├── step_functions/
-│   └── pipeline_orchestration.json
-│
-├── iam_permission/
-│   └── <IAM policy JSON files>
-│
-├── scripts/
-│   ├── aws_copy.sh
-│   └── information.md
-│
-├── data/
-│   └── <small reference files, if required>
-│
-├── .gitignore
-└── README.md
+|-- assets/architecture.png
+|-- data/ (10 *_category_id.json files)
+|-- data_quality/dq_lambda.py
+|-- glue_jobs/
+|   |-- bronze_to_silver_statistics.py
+|   `-- silver_to_gold_analytics.py
+|-- iam_permission/
+|   |-- yt-data-pipeline-glue-access.json
+|   |-- yt-data-pipeline-lambda-access.json
+|   `-- yt-data-pipeline-sfn-access.json
+|-- lambda/
+|   |-- json_to_parquet/lambda_function.py
+|   `-- youtube_api_integstion/lambda_function.py
+|-- scripts/
+|   |-- aws_copy.sh
+|   `-- information.md
+|-- step_functions/pipeline_orchestation.json
+|-- .gitignore
+`-- README.md
 ```
 
-Some components may currently exist only in AWS or under different local filenames. Before committing, compare this illustrative structure with `git status` and the actual project directory, and update the paths to match the files you maintain.
+This listing reflects the files tracked in this repository.
 
 ---
 
 ## 10. Data Quality Framework
 
-The data-quality Lambda queries the Silver table using Athena and returns a result that Step Functions evaluates before proceeding to Gold.
+The data-quality Lambda queries only the `clean_statistics` table supplied by the checked-in state machine, using Athena, then returns a result that Step Functions evaluates before proceeding to Gold. It reads at most 10,000 rows, so the checks apply to the sample returned by Athena, not necessarily the full table.
 
 ### Checks implemented in the current test version
 
@@ -324,7 +315,7 @@ The data-quality Lambda queries the Silver table using Athena and returns a resu
 | View-count sanity | Flags negative or implausibly high view counts |
 | Freshness | Checks whether the latest record is within the configured time window |
 
-The tested configuration used a minimum row count of 10, a maximum null rate of 5%, a 50-billion view-count sanity threshold, and a 48-hour freshness window. Confirm these thresholds against the currently deployed Lambda before changing or redeploying it.
+The code defaults to a minimum row count of 10 and a maximum null rate of 5%; the 50-billion view limit and 48-hour freshness window are constants. No AWS runtime test evidence is included in this repository.
 
 ### Quality-gate behavior
 
@@ -343,7 +334,7 @@ Step Functions Choice
     └── FAIL → Failure/quality notification
 ```
 
-A failed quality check should prevent promotion to Gold. Confirm that failure branches and retries in the deployed state machine match this intended behavior.
+In the checked-in state machine, only `quality_passed: true` continues to Gold. A false value or missing field follows the failure notification branch. Task errors are caught and routed to that branch.
 
 ---
 
@@ -396,13 +387,9 @@ US,GB,CA,IN
 
 ### Data-quality Lambda
 
-| Environment variable | Purpose |
-|---|---|
-| `SNS_ALERT_TOPIC_ARN` | SNS topic ARN |
-| `ATHENA_OUTPUT_LOCATION` | S3 location for Athena query results |
-| `ATHENA_WORKGROUP` | Athena workgroup, usually `primary` |
+The checked-in function reads `SNS_ALERT_TOPIC_ARN` and the optional `DQ_MIN_ROW_COUNT` and `DQ_MAX_NULL_PERCENT` thresholds. It queries Athena through `awswrangler`; the code does not read `ATHENA_OUTPUT_LOCATION` or `ATHENA_WORKGROUP` environment variables. Athena query-result configuration must be available through the runtime/Athena workgroup configuration.
 
-Use the variable names actually read by the deployed code. Do not commit API keys, credentials, or secret values in this README or in source control.
+Do not commit API keys, credentials, or secret values in this README or in source control.
 
 ---
 
@@ -507,30 +494,7 @@ Use the Step Functions execution graph to locate the first failing state, then i
 
 ## 17. Validation Results
 
-The observed Step Functions test execution completed successfully through ingestion, the parallel processing stage, data-quality evaluation, Silver-to-Gold processing, and the success-notification state.
-
-A separate data-quality Lambda test returned:
-
-```json
-{
-  "quality_passed": true,
-  "checks_passed": 9,
-  "checks_total": 9
-}
-```
-
-The test read a sample of 10,000 rows from the Silver table. These results confirm that the tested execution passed; they do not guarantee that all records or future executions will always pass.
-
-For a fresh end-to-end validation:
-
-1. Run the Step Functions state machine.
-2. Confirm new files are present in Bronze and Silver.
-3. Inspect the data-quality output from that same execution.
-4. Confirm the Gold job produced the expected output.
-5. Query the actual Gold table with Athena.
-6. Confirm the SNS notification was delivered.
-
----
+Repository-local validation can check Python syntax and JSON syntax, but it cannot confirm deployed AWS resources, permissions, runtime behavior, or successful end-to-end execution. No automated test suite or AWS execution result is included in this repository. Validate a deployment in AWS before claiming a successful runtime test.
 
 ## 18. Limitations and Future Enhancements
 
@@ -543,7 +507,7 @@ Potential next improvements:
 - Add schema evolution and partition-repair procedures.
 - Add CloudWatch metrics and dashboards for row counts, failures, duration, and freshness.
 - Add tested Athena queries and document the actual Gold schemas.
-- Review branch dependencies so parallel execution never races on required data.
+- Add parallel processing only after dependencies between branches are handled explicitly.
 - Add a cost and quota section for API usage, Glue runs, Athena scans, and S3 storage.
 
 These are suggested enhancements, not claims that each feature is currently deployed.
@@ -557,7 +521,7 @@ This project provides hands-on experience with:
 - Transforming nested JSON into structured Parquet datasets.
 - Using AWS Glue and PySpark for ETL.
 - Managing schemas and tables with the Glue Data Catalog.
-- Orchestrating parallel tasks and conditional flows with Step Functions.
+- Orchestrating sequential tasks and conditional flows with Step Functions.
 - Applying a data-quality gate before downstream processing.
 - Querying cataloged datasets using Athena SQL.
 - Sending pipeline status notifications with SNS.
