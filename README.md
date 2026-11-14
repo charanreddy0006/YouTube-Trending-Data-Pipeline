@@ -533,3 +533,9 @@ This project provides hands-on experience with:
 **Primary region:** `ap-south-1`  
 **Architecture pattern:** Medallion Data Lake (Bronze → Silver → Gold)  
 **Orchestration:** AWS Step Functions
+### Current Implementation Notes
+
+- The reference-data conversion Lambda is currently a placeholder and does not perform an active transformation.
+- Bronze-to-Silver processing currently supports CA, GB, US, and IN regions.
+- Data quality validation checks a sample of up to 10,000 records.
+- IAM policies should be reviewed and restricted according to deployed resource requirements.
